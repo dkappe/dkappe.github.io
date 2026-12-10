@@ -1,0 +1,437 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gl phase</title>
+<style>
+html,body{margin:0}
+#gl{width:100vw;height:100vh;display:block;touch-action:none}
+#hud{position:fixed;top:12px;left:12px;z-index:10;background:rgba(10,14,20,.6);color:#e8eef5;font:13px/1.5 system-ui,sans-serif;padding:10px 12px;border-radius:8px;backdrop-filter:blur(4px);user-select:none}
+#hud .row{display:flex;align-items:center;gap:8px;margin-top:6px}
+#hud .row label{width:52px}
+#hud .row output{width:56px;text-align:right}
+#fps,#res{margin:0;font-variant-numeric:tabular-nums}
+#reset{margin-top:8px;width:100%;padding:4px 8px;border:1px solid rgba(255,255,255,.3);border-radius:6px;background:rgba(255,255,255,.12);color:#e8eef5;cursor:pointer}
+#reset:hover{background:rgba(255,255,255,.22)}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">
+<p id="fps">fps: --</p>
+<p id="res">res: --</p>
+<div class="row"><label for="incl">Incl</label><input type="range" id="incl" min="-30" max="30" step="1" value="0"></div>
+<div class="row"><label for="orbit">Orbit</label><input type="range" id="orbit" min="0" max="3" step="0.01" value="0"></div>
+<div class="row"><label for="spin">Spin</label><input type="range" id="spin" min="0" max="0.99" step="0.01" value="0"></div>
+<div class="row"><label for="temp">Temp</label><input type="range" id="temp" min="3000" max="20000" step="100" value="6500"></div>
+<div class="row"><label for="beam">Beam</label><input type="range" id="beam" min="0" max="1" step="0.01" value="0.5"></div>
+<button id="reset" type="button">Reset View</button>
+</div>
+<script>
+"use strict";
+const VS_SRC = `#version 300 es
+out vec2 vUV;
+void main(){
+  vec2 pos = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUV = pos;
+  gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+}`;
+const FS_SRC = `#version 300 es
+precision highp float;
+in vec2 vUV;
+out vec4 fragColor;
+uniform vec3 uCamPos;
+uniform vec3 uCamForward;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTime;
+uniform vec4 uParams;
+uniform float uTemp;
+uniform vec2 uResolution;
+const float RS = 2.0;
+vec3 gStepVel;
+vec3 photonAccel(vec3 p, vec3 v){
+  vec3 L = cross(p, v);
+  float r2 = dot(p, p);
+  return -1.5 * RS * dot(L, L) / (r2 * r2 * sqrt(r2)) * p;
+}
+vec3 rk4Step(vec3 p, vec3 v, float h){
+  vec3 k1p = v;
+  vec3 k1v = photonAccel(p, v);
+  vec3 k2p = v + 0.5 * h * k1v;
+  vec3 k2v = photonAccel(p + 0.5 * h * k1p, v + 0.5 * h * k1v);
+  vec3 k3p = v + 0.5 * h * k2v;
+  vec3 k3v = photonAccel(p + 0.5 * h * k2p, v + 0.5 * h * k2v);
+  vec3 k4p = v + h * k3v;
+  vec3 k4v = photonAccel(p + h * k3p, v + h * k3v);
+  gStepVel = v + (h / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+  return p + (h / 6.0) * (k1p + 2.0 * k2p + 2.0 * k3p + k4p);
+}
+vec3 starfield(vec3 dir){
+  vec3 col = vec3(0.0);
+  vec3 sp = dir * 96.0;
+  vec3 cell = floor(sp);
+  for (int i = 0; i < 2; i++) {
+    vec3 off = vec3(float(i), float(i) * 0.5, float(i) * 0.25) - 0.5;
+    vec3 c = cell + off;
+    vec3 frac = sp - c;
+    float h1 = fract(sin(dot(c, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+    if (h1 < 0.035) {
+      vec3 pos = 0.25 + 0.5 * vec3(fract(h1 * 134.31), fract(h1 * 271.73), fract(h1 * 419.17));
+      float d = length(frac - pos);
+      float star = smoothstep(0.12, 0.0, d);
+      float mag = 0.3 + 0.7 * fract(h1 * 977.13);
+      col += star * mag * vec3(0.9, 0.95, 1.0);
+    }
+  }
+  return col;
+}
+float hash21(vec2 p){
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float vnoise(vec2 p){
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 q){
+  float sum = 0.0;
+  float amp = 0.5;
+  float norm = 0.0;
+  vec2 shift = vec2(100.0);
+  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++){
+    sum += amp * vnoise(q);
+    norm += amp;
+    q = rot * q * 2.0 + shift;
+    amp *= 0.5;
+  }
+  return sum / norm;
+}
+vec3 diskSample(vec3 hit, float r){
+  float rISCO = mix(3.0 * RS, 1.24 * RS, clamp(uParams.z, 0.0, 1.0));
+  const float R_OUT = 12.0 * RS;
+  float angle = atan(hit.z, hit.x) + uTime * 0.6 * pow(r,-1.5);
+  float rn = clamp((r - rISCO) / (R_OUT - rISCO), 0.0, 1.0);
+  vec2 q = vec2(cos(3.0 * angle), sin(3.0 * angle)) * 2.0 + vec2(r * 1.5 - uTime * 0.1, 0.0);
+  float fil = fbm(q);
+  float bands = smoothstep(0.35, 0.75, fil);
+  float radial = smoothstep(0.0, 0.1, rn) * (1.0 - smoothstep(0.75, 1.0, rn));
+  float tempMix = clamp(1.0 - rn, 0.0, 1.0) * clamp(uTemp / 10000.0, 0.0, 1.0);
+  vec3 cool = vec3(1.0, 0.45, 0.15);
+  vec3 hot = vec3(0.7, 0.85, 1.0);
+  vec3 col = mix(cool, hot, tempMix);
+  col *= (0.35 + 0.65 * bands) * radial * (1.6 - 1.1 * rn);
+  return col;
+}
+float dopplerFactor(vec3 pos){
+  float r = length(pos);
+  float beta = sqrt(RS / (2.0 * r));
+  vec3 radial = vec3(pos.x, 0.0, pos.z);
+  vec3 tangent = normalize(cross(vec3(0.0, 1.0, 0.0), radial));
+  vec3 betaVec = tangent * beta;
+  float gamma = 1.0 / sqrt(1.0 - dot(betaVec, betaVec));
+  vec3 dirToCam = normalize(uCamPos - pos);
+  float delta = 1.0 / (gamma * (1.0 - dot(betaVec, dirToCam)));
+  return delta;
+}
+vec3 traceRay(vec3 ro, vec3 rd){
+  vec3 p = ro;
+  vec3 v = normalize(rd);
+  float lengthp = length(p);
+  float rISCO = mix(3.0 * RS, 1.24 * RS, clamp(uParams.z, 0.0, 1.0));
+  vec3 diskAccum = vec3(0.0);
+  float transmittance = 1.0;
+  if (lengthp <= RS) return vec3(0.0);
+  for (int i = 0; i < 300; i++){
+    float h = 0.12 * lengthp;
+    if (lengthp < 1.8 * RS) h *= 0.15 + 0.85 * clamp((lengthp - RS) / (0.8 * RS), 0.0, 1.0);
+    h = max(h, 0.02);
+    vec3 pPrev = p;
+    p = rk4Step(p, v, h);
+    v = gStepVel;
+    lengthp = length(p);
+    if (pPrev.y * p.y <= 0.0 && pPrev.y != p.y){
+      vec3 lo = pPrev;
+      vec3 hi = p;
+      for (int j = 0; j < 8; j++){
+        vec3 mid = 0.5 * (lo + hi);
+        if (lo.y * mid.y <= 0.0) hi = mid; else lo = mid;
+      }
+      vec3 c = 0.5 * (lo + hi);
+      float r = length(c);
+      if (r >= rISCO && r <= 12.0 * RS){
+        vec3 emis = diskSample(c, r);
+        float deltaSR = min(dopplerFactor(c), 3.0);
+        float grav = sqrt(max(1.0 - RS / r, 0.0));
+        float delta = deltaSR * grav;
+        float alpha = clamp(0.6 * (RS / r), 0.0, 1.0);
+        float beam = pow(delta, 3.5 * uParams.w);
+        float blueT = smoothstep(1.0, 2.0, delta);
+        float orangeT = 1.0 - smoothstep(0.5, 1.0, delta);
+        vec3 tint = vec3(1.0) + vec3(0.15, 0.25, 0.55) * blueT - vec3(0.45, 0.18, 0.0) * orangeT;
+        diskAccum += transmittance * alpha * emis * tint * beam;
+        transmittance *= (1.0 - alpha);
+      }
+    }
+    if (lengthp <= RS) return diskAccum;
+    if (lengthp > 60.0) return diskAccum + transmittance * starfield(normalize(v));
+  }
+  if (lengthp > 1.8 * RS && dot(p, v) > 0.0) return diskAccum + transmittance * starfield(normalize(v));
+  return diskAccum;
+}
+// Narkowicz ACES filmic tone mapping fit
+vec3 acesToneMap(vec3 x){
+  float a = 2.51;
+  float b = 0.03;
+  float c = 2.43;
+  float d = 0.59;
+  float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+void main(){
+  vec2 ndc = (2.0 * gl_FragCoord.xy - uResolution) / uResolution;
+  float aspect = uResolution.x / uResolution.y;
+  vec3 rd = normalize(uCamForward + uCamRight * ndc.x * aspect + uCamUp * ndc.y);
+  vec3 color = traceRay(uCamPos, rd);
+  vec3 tm = acesToneMap(color);
+  vec3 gamma = pow(tm, vec3(1.0/2.2));
+  fragColor = vec4(clamp(gamma, 0.0, 1.0), 1.0);
+}`;
+function compileShader(gl, type, src) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(shader));
+    gl.deleteShader(shader);
+    throw new Error("shader compile failed");
+  }
+  return shader;
+}
+function createProgram(gl, vsSrc, fsSrc) {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(program));
+    gl.deleteProgram(program);
+    throw new Error("program link failed");
+  }
+  return program;
+}
+function resize(gl, canvas) {
+  canvas.width = innerWidth * devicePixelRatio;
+  canvas.height = innerHeight * devicePixelRatio;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+function initGL() {
+  const canvas = document.getElementById("gl");
+  const gl = canvas.getContext("webgl2");
+  if (!gl) throw new Error("webgl2 unavailable");
+  const program = createProgram(gl, VS_SRC, FS_SRC);
+  const state = { canvas, gl, program };
+  state.az = 0;
+  state.el = 0.5;
+  state.dist = 18;
+  state.targetAz = state.az;
+  state.targetEl = state.el;
+  state.targetDist = state.dist;
+  resize(gl, canvas);
+  return state;
+}
+const deg2rad = (d) => d * Math.PI / 180;
+const params = { incl: 0, orbit: 0, spin: 0, temp: 6500, beam: 0.5, el: deg2rad(-8 + 0) };
+function updateCamera(dt) {
+  const s = state;
+  if (!s.dragging) s.targetAz += params.orbit * dt;
+  const k = 1 - Math.exp(-dt * 10);
+  s.az += (s.targetAz - s.az) * k;
+  s.el += (s.targetEl - s.el) * k;
+  s.dist += (s.targetDist - s.dist) * k;
+}
+function clampEl(el) {
+  return Math.min(1.5, Math.max(-1.5, el));
+}
+const DIST_MIN = 4, DIST_MAX = 50;
+function clampDist(d) {
+  return Math.min(DIST_MAX, Math.max(DIST_MIN, d));
+}
+function wireCameraInput(state) {
+  const canvas = state.canvas;
+  const pointers = new Map();
+  let dragId = null;
+  let lastX = 0, lastY = 0;
+  let pinchDist = 0;
+  canvas.addEventListener("touchstart", (e) => { e.preventDefault(); }, { passive: false });
+  canvas.addEventListener("pointerdown", (e) => {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 1) {
+      dragId = e.pointerId;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    } else if (pointers.size === 2) {
+      dragId = null;
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+    }
+    state.dragging = pointers.size > 0;
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    const p = pointers.get(e.pointerId);
+    p.x = e.clientX;
+    p.y = e.clientY;
+    if (pointers.size >= 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinchDist > 0 && d > 0) {
+        state.targetDist = clampDist(state.targetDist * pinchDist / d);
+      }
+      pinchDist = d;
+    } else if (dragId === e.pointerId) {
+      state.targetAz += (e.clientX - lastX) * 0.005;
+      state.targetEl = clampEl(state.targetEl + (e.clientY - lastY) * 0.005);
+      lastX = e.clientX;
+      lastY = e.clientY;
+    }
+  });
+  const endPointer = (e) => {
+    pointers.delete(e.pointerId);
+    if (pointers.size === 0) {
+      dragId = null;
+      pinchDist = 0;
+    } else if (pointers.size === 1) {
+      pinchDist = 0;
+      const [id, rem] = [...pointers.entries()][0];
+      dragId = id;
+      lastX = rem.x;
+      lastY = rem.y;
+    }
+    state.dragging = pointers.size > 0;
+  };
+  window.addEventListener("pointerup", endPointer);
+  window.addEventListener("pointercancel", endPointer);
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    state.targetDist = clampDist(state.targetDist * Math.exp(e.deltaY * 0.001));
+  }, { passive: false });
+}
+function wireHUD(state) {
+  const inclEl = document.getElementById("incl");
+  const orbitEl = document.getElementById("orbit");
+  const spinEl = document.getElementById("spin");
+  const tempEl = document.getElementById("temp");
+  const beamEl = document.getElementById("beam");
+  const resetEl = document.getElementById("reset");
+  inclEl.addEventListener("input", () => {
+    params.incl = parseFloat(inclEl.value);
+    params.el = deg2rad(-8 + params.incl);
+    state.targetEl = clampEl(params.el);
+  });
+  orbitEl.addEventListener("input", () => { params.orbit = parseFloat(orbitEl.value); });
+  spinEl.addEventListener("input", () => { params.spin = parseFloat(spinEl.value); });
+  tempEl.addEventListener("input", () => { params.temp = parseFloat(tempEl.value); });
+  beamEl.addEventListener("input", () => { params.beam = parseFloat(beamEl.value); });
+  resetEl.addEventListener("click", () => {
+    inclEl.value = 16;
+    params.incl = 16;
+    params.el = deg2rad(-8 + params.incl);
+    state.targetAz = 0;
+    state.targetEl = clampEl(params.el);
+    state.targetDist = clampDist(18);
+  });
+}
+function cameraPosition(s) {
+  const ce = Math.cos(s.el), se = Math.sin(s.el);
+  return [
+    s.dist * ce * Math.cos(s.az),
+    s.dist * se,
+    s.dist * ce * Math.sin(s.az),
+  ];
+}
+function normalize(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+function cross(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+function cameraBasis(s) {
+  const eye = cameraPosition(s);
+  const forward = normalize([-eye[0], -eye[1], -eye[2]]);
+  const right = normalize(cross(forward, [0, 1, 0]));
+  const up = cross(right, forward);
+  return { forward, right, up };
+}
+function render(state) {
+  const gl = state.gl;
+  gl.useProgram(state.program);
+  if (!state.loc) {
+    state.loc = {};
+    for (const name of ["uCamPos", "uCamForward", "uCamRight", "uCamUp", "uTime", "uParams", "uTemp", "uResolution"]) {
+      state.loc[name] = gl.getUniformLocation(state.program, name);
+    }
+  }
+  const eye = cameraPosition(state);
+  const { forward, right, up } = cameraBasis(state);
+  gl.uniform3fv(state.loc.uCamPos, eye);
+  gl.uniform3fv(state.loc.uCamForward, forward);
+  gl.uniform3fv(state.loc.uCamRight, right);
+  gl.uniform3fv(state.loc.uCamUp, up);
+  gl.uniform1f(state.loc.uTime, state.time);
+  // uParams layout: x = orbit (unused by shader), y = incl (unused), z = spin, w = beam. Disk temperature (Kelvin) is uploaded separately via uTemp.
+  gl.uniform4f(state.loc.uParams, params.orbit, params.incl, params.spin, params.beam);
+  gl.uniform1f(state.loc.uTemp, params.temp);
+  gl.uniform2f(state.loc.uResolution, state.canvas.width, state.canvas.height);
+  gl.clearColor(0.02, 0.03, 0.05, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+const state = initGL();
+state.time = 0;
+state.loc = null;
+wireCameraInput(state);
+wireHUD(state);
+window.addEventListener("resize", () => resize(state.gl, state.canvas));
+const fpsEl = document.getElementById("fps");
+const resEl = document.getElementById("res");
+const frameTimes = [];
+let hudTimer = 0;
+let lastTime = performance.now();
+function frame() {
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastTime) / 1000);
+  lastTime = now;
+  state.time += dt;
+  updateCamera(dt);
+  render(state);
+  frameTimes.push(now);
+  while (frameTimes.length && frameTimes[0] < now - 1000) frameTimes.shift();
+  hudTimer += dt;
+  if (hudTimer >= 0.25) {
+    hudTimer = 0;
+    fpsEl.textContent = "fps: " + frameTimes.length;
+    resEl.textContent = "res: " + state.canvas.width + "x" + state.canvas.height + " @" + devicePixelRatio + "x";
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
