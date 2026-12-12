@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FM Synthesizer</title>
+  <style>
+    body { font-family: sans-serif; margin: 1rem; background: #111; color: #eee; }
+    canvas { display: block; margin: 0.5rem 0; background: #000; width: 100%; max-width: 640px; height: auto; }
+    #controls { margin: 0.5rem 0; }
+    #octave-shift { background: #333; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 0.3rem 0.9rem; cursor: pointer; }
+    #poly-dots { margin-left: 0.8rem; vertical-align: middle; }
+    #algorithm-select { margin-left: 0.8rem; vertical-align: middle; background: #333; color: #eee; border: 1px solid #555; border-radius: 4px; }
+    .op-group { display: inline-block; margin-left: 0.8rem; vertical-align: middle; }
+    .param { display: inline-block; margin-right: 0.5rem; font-size: 0.75rem; vertical-align: middle; }
+    .param input[type="range"] { display: block; width: 90px; }
+    .poly-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #2c2c2c; border: 1px solid #5a5a5a; margin-left: 0.35rem; }
+    .poly-dot.lit { background: #7fb8ff; border-color: #cfe6ff; box-shadow: 0 0 6px 1px #7fb8ff; }
+    #piano { position: relative; height: 120px; margin-top: 0.5rem; user-select: none; -webkit-user-select: none; touch-action: none; }
+    .key { position: absolute; top: 0; box-sizing: border-box; cursor: pointer; }
+    .key.white { height: 100%; background: #f5f5f5; border: 1px solid #222; border-radius: 0 0 4px 4px; }
+    .key.white.active { background: #7fb8ff; }
+    .key.black { height: 62%; background: #111; border: 1px solid #000; border-radius: 0 0 4px 4px; z-index: 2; }
+    .key.black.active { background: #2f6fd0; }
+  </style>
+</head>
+<body>
+  <h1>FM Synthesizer</h1>
+  <canvas id="scope" width="640" height="160" aria-label="Oscilloscope"></canvas>
+  <canvas id="spectrogram" width="640" height="160" aria-label="Spectrogram"></canvas>
+  <div id="controls"><button id="octave-shift" type="button">Octave shift: 0</button><span id="poly-dots" aria-label="Active voices"><span class="poly-dot"></span><span class="poly-dot"></span><span class="poly-dot"></span><span class="poly-dot"></span><span class="poly-dot"></span><span class="poly-dot"></span></span></div>
+  <div id="piano"></div>
+  <div id="audio-error" hidden>Web Audio API is not supported in this browser.</div>
+  <script>
+    function getContext() {
+      /* lazy singleton */
+      if (!getContext.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          const notice = document.getElementById('audio-error');
+          if (notice) notice.hidden = false;
+          return null;
+        }
+        try {
+          getContext.ctx = new AudioCtx();
+        } catch (err) {
+          const notice = document.getElementById('audio-error');
+          if (notice) notice.hidden = false;
+          return null;
+        }
+      }
+      return getContext.ctx;
+    }
+
+    // --- DSP engine ---
+
+    const ENV_FLOOR = 0.0001;
+
+    const VOICE_GLIDE_TC = 0.015;
+
+    const VOICE_DEFAULTS = {
+      algorithm: 'serial',
+      operators: [
+        { ratio: 1.0,  detune:  0, level: 0.5,  attack: 0.004, decay: 0.35, sustain: 0.6,  release: 0.4 },
+        { ratio: 2.0,  detune:  0, level: 0.45, attack: 0.003, decay: 0.25, sustain: 0.5,  release: 0.35 },
+        { ratio: 3.0,  detune:  7, level: 0.4,  attack: 0.003, decay: 0.2,  sustain: 0.4,  release: 0.3 },
+        { ratio: 4.2,  detune: -5, level: 0.35, attack: 0.002, decay: 0.15, sustain: 0.35, release: 0.25 }
+      ]
+    };
+
+    const PRESETS = {
+      'E-Piano': {
+        algorithm: 'feedback',
+        operators: [
+          { ratio: 1.0, detune: 0, level: 0.8, attack: 0.001, decay: 1.2, sustain: 0.25, release: 1.0 },
+          { ratio: 3.01, detune: 2, level: 0.5, attack: 0.001, decay: 0.5, sustain: 0.0, release: 0.6 },
+          { ratio: 2.0, detune: -3, level: 0.4, attack: 0.002, decay: 0.2, sustain: 0.0, release: 0.4 },
+          { ratio: 7.02, detune: 5, level: 0.3, attack: 0.001, decay: 0.1, sustain: 0.0, release: 0.3 }
+        ],
+        fx: { filterFrequency: 9000, filterQ: 2, delayTime: 0.28, delayFeedback: 0.35, limiterThreshold: -10 }
+      },
+      'Metallic Bass': {
+        algorithm: 'feedback',
+        operators: [
+          { ratio: 0.5, detune: 0, level: 0.9, attack: 0.001, decay: 0.8, sustain: 0.6, release: 2.5 },
+          { ratio: 0.5, detune: 12, level: 0.7, attack: 0.001, decay: 0.4, sustain: 0.3, release: 2.0 },
+          { ratio: 2.5, detune: -20, level: 0.55, attack: 0.001, decay: 0.25, sustain: 0.0, release: 1.5 },
+          { ratio: 4.0, detune: 33, level: 0.4, attack: 0.001, decay: 0.15, sustain: 0.0, release: 1.2 }
+        ],
+        fx: { filterFrequency: 2400, filterQ: 5, delayTime: 0.19, delayFeedback: 0.4, limiterThreshold: -6 }
+      },
+      'Brass Pad': {
+        algorithm: 'dual',
+        operators: [
+          { ratio: 1.0, detune: 0, level: 0.6, attack: 0.4, decay: 1.5, sustain: 0.85, release: 1.8 },
+          { ratio: 1.0, detune: 8, level: 0.5, attack: 0.5, decay: 1.2, sustain: 0.8, release: 1.6 },
+          { ratio: 2.0, detune: -6, level: 0.35, attack: 0.3, decay: 0.8, sustain: 0.6, release: 1.4 },
+          { ratio: 3.0, detune: 4, level: 0.3, attack: 0.25, decay: 0.6, sustain: 0.5, release: 1.2 }
+        ],
+        fx: { filterFrequency: 6000, filterQ: 1, delayTime: 0.42, delayFeedback: 0.5, limiterThreshold: -14 }
+      },
+      'Bell': {
+        algorithm: 'serial',
+        operators: [
+          { ratio: 1.0, detune: 0, level: 0.7, attack: 0.001, decay: 2.8, sustain: 0.0, release: 3.5 },
+          { ratio: 3.51, detune: 0, level: 0.5, attack: 0.001, decay: 1.8, sustain: 0.0, release: 2.5 },
+          { ratio: 5.43, detune: 0, level: 0.4, attack: 0.001, decay: 1.2, sustain: 0.0, release: 2.0 },
+          { ratio: 7.87, detune: 0, level: 0.3, attack: 0.001, decay: 0.8, sustain: 0.0, release: 1.5 }
+        ],
+        fx: { filterFrequency: 12000, filterQ: 1.5, delayTime: 0.55, delayFeedback: 0.55, limiterThreshold: -18 }
+      }
+    };
+
+    const ALGORITHMS = ['serial', 'dual', 'parallel', 'feedback'];
+    const FM_RECEIVERS = [0, 1, 2];
+    const FM_DIP_TC = 0.0015;
+    const FM_REWIRE_DELAY = 0.008;
+
+    let currentAlgorithm = VOICE_DEFAULTS.algorithm || 'serial';
+    const liveVoices = [];
+
+    const MAX_VOICES = 6;
+    const STEAL_RAMP_S = 0.01;
+    const voiceRing = new Array(MAX_VOICES).fill(null);
+    let ringHead = 0;
+    let ringCount = 0;
+    const noteSources = new Map();
+    const polyDots = document.querySelectorAll('#poly-dots .poly-dot');
+
+    function getVoiceBus() {
+      const ctx = getContext();
+      if (!ctx) return null;
+      /* lazy singleton */
+      if (!getVoiceBus.bus) {
+        getVoiceBus.bus = ctx.createGain();
+        getVoiceBus.bus.gain.value = 1;
+      }
+      return getVoiceBus.bus;
+    }
+
+    function getMasterChain() {
+      const ctx = getContext();
+      if (!ctx) return null;
+      /* lazy singleton */
+      if (!getMasterChain.chain) {
+        const voiceBus = getVoiceBus();
+
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 12000;
+        filter.Q.value = 4;
+        voiceBus.connect(filter);
+
+        const delayL = ctx.createDelay(2);
+        const delayR = ctx.createDelay(2);
+        delayL.delayTime.value = 0.32;
+        delayR.delayTime.value = 0.32;
+
+        const panLeftOut = ctx.createStereoPanner();
+        panLeftOut.pan.value = -1;
+        const panRightPing = ctx.createStereoPanner();
+        panRightPing.pan.value = 1;
+        const panLeftCross = ctx.createStereoPanner();
+        panLeftCross.pan.value = -1;
+        const panRightMix = ctx.createStereoPanner();
+        panRightMix.pan.value = 1;
+        const delayFeedback = ctx.createGain();
+        delayFeedback.gain.value = 0.45;
+        const delayMix = ctx.createGain();
+        delayMix.gain.value = 1;
+        const dryGain = ctx.createGain();
+        dryGain.gain.value = 0.7;
+
+        filter.connect(delayL);
+        delayL.connect(panLeftOut);
+        panLeftOut.connect(delayMix);
+        delayL.connect(panRightPing);
+        panRightPing.connect(delayR);
+        delayR.connect(panLeftCross);
+        panLeftCross.connect(delayFeedback);
+        delayFeedback.connect(delayL);
+        delayR.connect(panRightMix);
+        panRightMix.connect(delayMix);
+        filter.connect(dryGain);
+        dryGain.connect(delayMix);
+
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -10;
+        limiter.knee.value = 6;
+        limiter.ratio.value = 12;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.25;
+
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.5;
+
+        delayMix.connect(limiter);
+        limiter.connect(analyser);
+        analyser.connect(ctx.destination);
+
+        getMasterChain.chain = {
+          filter,
+          delayL,
+          delayR,
+          delayFeedback,
+          dryGain,
+          limiter,
+          analyser
+        };
+      }
+      return getMasterChain.chain;
+    }
+
+    // --- test surface (used by tests/check.sh) ---
+
+    function getMasterFilter() {
+      return getMasterChain().filter;
+    }
+
+    function getDelayLeft() {
+      return getMasterChain().delayL;
+    }
+
+    function getDelayRight() {
+      return getMasterChain().delayR;
+    }
+
+    function getDelayFeedback() {
+      return getMasterChain().delayFeedback;
+    }
+
+    function getMasterLimiter() {
+      return getMasterChain().limiter;
+    }
+
+    function getAnalyser() {
+      return getMasterChain().analyser;
+    }
+
+    function getAlgorithm() {
+      return currentAlgorithm;
+    }
+
+    function wiringFor(name) {
+      switch (name) {
+        case 'dual':
+          return {
+            carriers: [0, 2],
+            links: [[1, 0], [3, 2]],
+            feedback: null
+          };
+        case 'parallel':
+          return {
+            carriers: [0],
+            links: [[1, 0], [2, 0], [3, 0]],
+            feedback: null
+          };
+        case 'feedback':
+          return {
+            carriers: [0],
+            links: [[1, 0], [2, 1], [3, 2]],
+            feedback: { op: 1, gain: 0.5 }
+          };
+        default:
+          return {
+            carriers: [0],
+            links: [[1, 0], [2, 1], [3, 2]],
+            feedback: null
+          };
+      }
+    }
+
+    function applyWiring(voice, wiring) {
+      const ops = voice.operators;
+      ops.forEach(o => o.level.disconnect());
+      wiring.links.forEach(pair => ops[pair[0]].level.connect(ops[pair[1]].fmDepth));
+      wiring.carriers.forEach(c => ops[c].level.connect(voice.output));
+      if (wiring.feedback) {
+        if (!voice.fb) {
+          voice.fb = getContext().createGain();
+          voice.fb.gain.value = wiring.feedback.gain;
+          voice.fb.connect(ops[wiring.feedback.op].fmDepth);
+          voice.fbDelay = getContext().createDelay(0.1);
+          voice.fbDelay.delayTime.value = 0;
+          voice.fbDelay.connect(voice.fb);
+        }
+        ops[wiring.feedback.op].level.connect(voice.fbDelay);
+      } else if (voice.fb) {
+        voice.fb.disconnect();
+        voice.fb = null;
+        voice.fbDelay.disconnect();
+        voice.fbDelay = null;
+      }
+    }
+
+    function rewireVoice(voice, name) {
+      const now = getContext().currentTime;
+      if (voice.rewireTimer) clearTimeout(voice.rewireTimer);
+      voice.algorithm = name;
+      FM_RECEIVERS.forEach(i => {
+        voice.operators[i].fmDepth.gain.setTargetAtTime(ENV_FLOOR, now, FM_DIP_TC);
+      });
+      voice.rewireTimer = setTimeout(() => {
+        voice.rewireTimer = null;
+        applyWiring(voice, wiringFor(name));
+        const t = getContext().currentTime;
+        FM_RECEIVERS.forEach(i => {
+          voice.operators[i].fmDepth.gain.setTargetAtTime(voice.fmDepths[i], t, FM_DIP_TC);
+        });
+      }, FM_REWIRE_DELAY * 1000);
+    }
+
+    function createOperator(ctx, freq, cfg, outNode) {
+      const osc = ctx.createOscillator();
+      osc.frequency.value = freq * cfg.ratio;
+      osc.detune.value = cfg.detune;
+      const env = ctx.createGain();
+      env.gain.value = ENV_FLOOR;
+      const level = ctx.createGain();
+      level.gain.value = cfg.level;
+      osc.connect(env);
+      env.connect(level);
+      level.connect(outNode);
+      const fmDepth = ctx.createGain();
+      fmDepth.gain.value = freq * 0.5;
+      fmDepth.connect(osc.frequency);
+      return { osc, env, level, fmDepth, cfg };
+    }
+
+    function applyOperatorParams(voice, o, src, glide) {
+      if (src.ratio !== undefined) {
+        o.cfg.ratio = src.ratio;
+        glide(o.osc.frequency, voice.frequency * src.ratio);
+      }
+      if (src.detune !== undefined) {
+        o.cfg.detune = src.detune;
+        glide(o.osc.detune, src.detune);
+      }
+      if (src.level !== undefined) {
+        o.cfg.level = src.level;
+        glide(o.level.gain, src.level);
+      }
+      if (src.attack !== undefined) o.cfg.attack = src.attack;
+      if (src.decay !== undefined) o.cfg.decay = src.decay;
+      if (src.sustain !== undefined) o.cfg.sustain = src.sustain;
+      if (src.release !== undefined) o.cfg.release = src.release;
+    }
+
+    function createVoice(freq) {
+      const ctx = getContext();
+      const cfgs = VOICE_DEFAULTS.operators.map(o => Object.assign({}, o));
+      const output = ctx.createGain();
+      output.gain.value = 1;
+      output.connect(getVoiceBus());
+      const ops = [];
+      cfgs.forEach((cfg, i) => ops.push(createOperator(ctx, freq, cfg, i === 0 ? output : ops[i - 1].fmDepth)));
+      const voice = {
+        frequency: freq,
+        operators: ops,
+        output,
+        algorithm: currentAlgorithm,
+        fb: null,
+        fbDelay: null,
+        rewireTimer: null,
+        fmDepths: ops.map(o => o.fmDepth.gain.value),
+        trigger() {
+          const t = ctx.currentTime;
+          ops.forEach(o => {
+            o.osc.start(t);
+            const g = o.env.gain;
+            g.cancelScheduledValues(t);
+            g.setValueAtTime(ENV_FLOOR, t);
+            g.exponentialRampToValueAtTime(1, t + o.cfg.attack);
+            g.exponentialRampToValueAtTime(Math.max(o.cfg.sustain, ENV_FLOOR), t + o.cfg.attack + o.cfg.decay);
+          });
+        },
+        release() {
+          const t = ctx.currentTime;
+          ops.forEach(o => {
+            const g = o.env.gain;
+            g.cancelScheduledValues(t);
+            g.setTargetAtTime(ENV_FLOOR, t, o.cfg.release / 4);
+            o.osc.stop(t + o.cfg.release + 0.1);
+          });
+          const tailMs = (Math.max.apply(null, ops.map(o => o.cfg.release)) + 0.4) * 1000;
+          setTimeout(() => {
+            const idx = liveVoices.indexOf(voice);
+            if (idx !== -1) liveVoices.splice(idx, 1);
+            const ringEntry = ringItems().find(e => e.voice === voice);
+            if (ringEntry) {
+              ringRemove(ringEntry);
+              updatePolyphonyIndicator();
+            }
+          }, tailMs);
+        },
+        hardStop() {
+          const t = ctx.currentTime;
+          ops.forEach(o => {
+            if (o.env.gain.cancelAndHoldAtTime) {
+              o.env.gain.cancelAndHoldAtTime(t);
+            } else {
+              o.env.gain.cancelScheduledValues(t);
+            }
+            o.osc.stop(t + STEAL_RAMP_S + 0.02);
+          });
+          voice.output.gain.cancelScheduledValues(t);
+          voice.output.gain.setValueAtTime(voice.output.gain.value, t);
+          voice.output.gain.linearRampToValueAtTime(ENV_FLOOR, t + STEAL_RAMP_S);
+          if (voice.rewireTimer) {
+            clearTimeout(voice.rewireTimer);
+            voice.rewireTimer = null;
+          }
+          const idx = liveVoices.indexOf(voice);
+          if (idx !== -1) liveVoices.splice(idx, 1);
+          const ringEntry = ringItems().find(e => e.voice === voice);
+          if (ringEntry) {
+            noteSources.delete(ringEntry.midi);
+            ringRemove(ringEntry);
+            updatePolyphonyIndicator();
+          }
+        },
+        setParams(overrides) {
+          const t = ctx.currentTime;
+          ops.forEach((o, i) => {
+            const ovr = (overrides && overrides[i]) || {};
+            applyOperatorParams(voice, o, ovr, (param, value) => param.setTargetAtTime(value, t, VOICE_GLIDE_TC));
+          });
+        }
+      };
+      applyWiring(voice, wiringFor(currentAlgorithm));
+      liveVoices.push(voice);
+      return voice;
+    }
+
+    function midiToHz(midi) {
+      return 440 * Math.pow(2, (midi - 69) / 12);
+    }
+
+    function ringItems() {
+      const items = [];
+      for (let n = 0; n < ringCount; n++) items.push(voiceRing[(ringHead + n) % MAX_VOICES]);
+      return items;
+    }
+
+    function ringPush(entry) {
+      voiceRing[(ringHead + ringCount) % MAX_VOICES] = entry;
+      ringCount++;
+    }
+
+    function ringShift() {
+      if (ringCount === 0) return null;
+      const entry = voiceRing[ringHead];
+      voiceRing[ringHead] = null;
+      ringHead = (ringHead + 1) % MAX_VOICES;
+      ringCount--;
+      return entry;
+    }
+
+    function ringRemove(entry) {
+      const kept = ringItems().filter(e => e !== entry);
+      voiceRing.fill(null);
+      ringHead = 0;
+      ringCount = 0;
+      kept.forEach(el => ringPush(el));
+    }
+
+    function stealVoice(voice) {
+      voice.hardStop();
+      updatePolyphonyIndicator();
+    }
+
+    let octaveShift = 0;
+
+    function resumeAudio() {
+      const ctx = getContext();
+      if (!ctx) return;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        const resumed = ctx.resume();
+        if (resumed && typeof resumed.catch === 'function') resumed.catch(() => {});
+      }
+    }
+    window.addEventListener('pointerdown', resumeAudio);
+
+    function noteOn(midi, source) {
+      if (!getContext()) return null;
+      getMasterChain();
+      const entry = ringItems().find(e => e.midi === midi);
+      if (entry) {
+        if (entry.releasing) {
+          stealVoice(entry.voice);
+        } else {
+          let sources = noteSources.get(midi);
+          if (!sources) {
+            sources = new Set();
+            noteSources.set(midi, sources);
+          }
+          sources.add(source);
+          return entry.voice;
+        }
+      }
+      if (liveVoices.length >= MAX_VOICES) {
+        const releasingVoice = liveVoices.find(v => {
+          const ringEntry = ringItems().find(e => e.voice === v);
+          return ringEntry && ringEntry.releasing;
+        });
+        if (releasingVoice) stealVoice(releasingVoice);
+      }
+      if (ringCount === MAX_VOICES) {
+        const oldest = voiceRing[ringHead];
+        noteSources.delete(oldest.midi);
+        stealVoice(oldest.voice);
+      }
+      const voice = createVoice(midiToHz(midi));
+      ringPush({ midi, voice });
+      noteSources.set(midi, new Set([source]));
+      voice.trigger();
+      updatePolyphonyIndicator();
+      return voice;
+    }
+
+    function noteOff(midi, source) {
+      const entry = ringItems().find(e => e.midi === midi);
+      if (!entry) return;
+      const sources = noteSources.get(midi);
+      if (!sources || !sources.has(source)) return;
+      sources.delete(source);
+      if (sources.size > 0) return;
+      noteSources.delete(midi);
+      if (entry.releasing) return;
+      entry.releasing = true;
+      entry.voice.release();
+      updatePolyphonyIndicator();
+    }
+
+    function getActiveVoices() {
+      return ringItems();
+    }
+
+    function getActiveVoiceCount() {
+      return liveVoices.length;
+    }
+
+    function updatePolyphonyIndicator() {
+      const count = getActiveVoiceCount();
+      polyDots.forEach((dot, i) => dot.classList.toggle('lit', i < count));
+    }
+
+    function setAlgorithm(name) {
+      if (ALGORITHMS.indexOf(name) === -1) return;
+      if (name === currentAlgorithm) return;
+      currentAlgorithm = name;
+      liveVoices.slice().forEach(voice => rewireVoice(voice, name));
+    }
+
+    // --- UI ---
+
+    function noteName(midi) {
+      const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+      return NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
+    }
+
+    function refreshKeyLabels() {
+      const keys = document.querySelectorAll('.key[data-midi]');
+      for (let i = 0; i < keys.length; i++) {
+        keys[i].setAttribute('aria-label', noteName(Number(keys[i].dataset.midi) + octaveShift));
+      }
+    }
+
+    (function buildPiano() {
+      const piano = document.getElementById('piano');
+      const LOW_MIDI = 60;
+      const HIGH_MIDI = 83;
+      const IS_BLACK = { 1: true, 3: true, 6: true, 8: true, 10: true };
+
+      let whiteCount = 0;
+      for (let midi = LOW_MIDI; midi <= HIGH_MIDI; midi++) {
+        if (!IS_BLACK[midi % 12]) whiteCount++;
+      }
+      const whiteW = 100 / whiteCount;
+      const blackW = whiteW * 0.6;
+
+      function makeKey(cls, midi, left, width) {
+        const el = document.createElement('div');
+        el.className = 'key ' + cls;
+        el.setAttribute('aria-label', noteName(midi));
+        el.setAttribute('tabindex', '0');
+        el.setAttribute('role', 'button');
+        el.setAttribute('aria-pressed', 'false');
+        el.dataset.midi = String(midi);
+        el.style.left = left + '%';
+        el.style.width = width + '%';
+        let pressedMidi = null;
+        const pressSources = new Set();
+        const syncKeyVisual = function () {
+          if (pressSources.size > 0) {
+            el.classList.add('active');
+            el.setAttribute('aria-pressed', 'true');
+          } else {
+            el.classList.remove('active');
+            el.setAttribute('aria-pressed', 'false');
+          }
+        };
+        el.addKeySource = function (source) {
+          pressSources.add(source);
+          syncKeyVisual();
+        };
+        el.removeKeySource = function (source) {
+          pressSources.delete(source);
+          syncKeyVisual();
+        };
+        el.addEventListener('pointerdown', function (e) {
+          e.preventDefault();
+          if (el.dataset.pressed) return;
+          resumeAudio();
+          el.dataset.pressed = '1';
+          pressedMidi = midi + octaveShift;
+          el.addKeySource('piano:' + midi);
+          noteOn(pressedMidi, 'piano:' + midi);
+        });
+        const release = function () {
+          if (!el.dataset.pressed) return;
+          delete el.dataset.pressed;
+          el.removeKeySource('piano:' + midi);
+          noteOff(pressedMidi, 'piano:' + midi);
+          pressedMidi = null;
+        };
+        let buttonMidi = null;
+        const releaseButton = function () {
+          if (!pressSources.has('button')) return;
+          el.removeKeySource('button');
+          delete el.dataset.buttonPressed;
+          noteOff(buttonMidi, 'button');
+          buttonMidi = null;
+        };
+        el.addEventListener('keydown', function (e) {
+          if (!(e.key === 'Enter' || e.key === ' ')) return;
+          if (e.key === ' ') e.preventDefault();
+          if (e.repeat) return;
+          if (pressSources.has('button')) return;
+          buttonMidi = midi + octaveShift;
+          el.addKeySource('button');
+          el.dataset.buttonPressed = '1';
+          noteOn(buttonMidi, 'button');
+        });
+        el.addEventListener('keyup', function (e) {
+          if (!(e.key === 'Enter' || e.key === ' ')) return;
+          releaseButton();
+        });
+        el.addEventListener('click', function (e) {
+          if (e.detail !== 0) return;
+          if (pressSources.size > 0) return;
+          resumeAudio();
+          const clickSource = 'synthetic-click:' + midi;
+          const clickMidi = midi + octaveShift;
+          el.addKeySource(clickSource);
+          noteOn(clickMidi, clickSource);
+          setTimeout(function () {
+            el.removeKeySource(clickSource);
+            noteOff(clickMidi, clickSource);
+          }, 150);
+        });
+        el.releaseButtonKey = releaseButton;
+        el.releaseKey = release;
+        el.addEventListener('pointerup', release);
+        el.addEventListener('pointerleave', release);
+        el.addEventListener('pointercancel', release);
+        el.addEventListener('blur', releaseButton);
+        return el;
+      }
+
+      let whiteIndex = 0;
+      for (let midi = LOW_MIDI; midi <= HIGH_MIDI; midi++) {
+        if (IS_BLACK[midi % 12]) {
+          piano.appendChild(makeKey('black', midi, whiteIndex * whiteW - blackW / 2, blackW));
+        } else {
+          piano.appendChild(makeKey('white', midi, whiteIndex * whiteW, whiteW));
+          whiteIndex++;
+        }
+      }
+
+      piano.addEventListener('dragstart', function (e) { e.preventDefault(); });
+    })();
+
+    // --- Computer keyboard playing ---
+    // Tracker-style QWERTY mapping covering the two-octave C4-B5 range (MIDI 60-83),
+    // black keys sitting on the row above each white-key row:
+    //   lower octave (Z row): Z=C4 S=C#4 X=D4 D=D#4 C=E4 V=F4 G=F#4 B=G4 H=G#4 N=A4 J=A#4 M=B4
+    //   upper octave (Q row): Q=C5 2=C#5 W=D5 3=D#5 E=E5 R=F5 5=F#5 T=G5 6=G#5 Y=A5 7=A#5 U=B5
+    const KEY_TO_MIDI = {
+      z: 60, s: 61, x: 62, d: 63, c: 64, v: 65, g: 66, b: 67, h: 68, n: 69, j: 70, m: 71,
+      q: 72, '2': 73, w: 74, '3': 75, e: 76, r: 77, '5': 78, t: 79, '6': 80, y: 81, '7': 82, u: 83
+    };
+    const CODE_TO_MIDI = {
+      KeyZ: 60, KeyS: 61, KeyX: 62, KeyD: 63, KeyC: 64, KeyV: 65, KeyG: 66, KeyB: 67, KeyH: 68, KeyN: 69, KeyJ: 70, KeyM: 71,
+      KeyQ: 72, Digit2: 73, KeyW: 74, Digit3: 75, KeyE: 76, KeyR: 77, Digit5: 78, KeyT: 79, Digit6: 80, KeyY: 81, Digit7: 82, KeyU: 83
+    };
+    const heldKeyboardNotes = new Map();
+
+    function heldKeyboardId(e) {
+      if (CODE_TO_MIDI[e.code] !== undefined) return e.code;
+      if (KEY_TO_MIDI[e.key.toLowerCase()] !== undefined) return e.key.toLowerCase();
+      return null;
+    }
+
+    function keyElementFor(midi) {
+      return document.querySelector('.key[data-midi="' + midi + '"]');
+    }
+
+    window.addEventListener('keydown', function (e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target;
+      if (target && typeof target.tagName === 'string') {
+        const tag = target.tagName.toUpperCase();
+        if (tag === 'SELECT' || tag === 'TEXTAREA') return;
+        if (tag === 'INPUT' && target.type !== 'range') return;
+      }
+      resumeAudio();
+      if (e.repeat) return;
+      const id = heldKeyboardId(e);
+      if (id === null) return;
+      const midi = CODE_TO_MIDI[id] !== undefined ? CODE_TO_MIDI[id] : KEY_TO_MIDI[id];
+      if (heldKeyboardNotes.has(id)) return;
+      const shifted = midi + octaveShift;
+      heldKeyboardNotes.set(id, shifted);
+      noteOn(shifted, 'kbd:' + id);
+      const el = keyElementFor(midi);
+      if (el) el.addKeySource('kbd:' + id);
+    });
+
+    window.addEventListener('keyup', function (e) {
+      const id = heldKeyboardId(e);
+      if (id === null || !heldKeyboardNotes.has(id)) return;
+      const shifted = heldKeyboardNotes.get(id);
+      heldKeyboardNotes.delete(id);
+      noteOff(shifted, 'kbd:' + id);
+      const baseMidi = CODE_TO_MIDI[id] !== undefined ? CODE_TO_MIDI[id] : KEY_TO_MIDI[id];
+      const el = keyElementFor(baseMidi);
+      if (el) el.removeKeySource('kbd:' + id);
+    });
+
+    window.addEventListener('blur', function () {
+      heldKeyboardNotes.forEach(function (shifted, id) {
+        noteOff(shifted, 'kbd:' + id);
+        const baseMidi = CODE_TO_MIDI[id] !== undefined ? CODE_TO_MIDI[id] : KEY_TO_MIDI[id];
+        const el = keyElementFor(baseMidi);
+        if (el) el.removeKeySource('kbd:' + id);
+      });
+      const pressedKeys = document.querySelectorAll('.key[data-pressed]');
+      for (let i = 0; i < pressedKeys.length; i++) {
+        if (typeof pressedKeys[i].releaseKey === 'function') pressedKeys[i].releaseKey();
+      }
+      const buttonKeys = document.querySelectorAll('.key[data-button-pressed]');
+      for (let i = 0; i < buttonKeys.length; i++) {
+        if (typeof buttonKeys[i].releaseButtonKey === 'function') buttonKeys[i].releaseButtonKey();
+      }
+      heldKeyboardNotes.clear();
+    });
+
+    (function buildOctaveToggle() {
+      const btn = document.getElementById('octave-shift');
+      const SHIFTS = [0, 12, -12];
+      let index = 0;
+      btn.addEventListener('click', function () {
+        resumeAudio();
+        index = (index + 1) % SHIFTS.length;
+        octaveShift = SHIFTS[index];
+        btn.textContent = 'Octave shift: ' + (octaveShift > 0 ? '+' : '') + octaveShift;
+        refreshKeyLabels();
+      });
+    })();
+
+    const SLIDER_PARAMS = [
+      { name: 'ratio', min: 0.25, max: 8, step: 0.01 },
+      { name: 'detune', min: -50, max: 50, step: 1 },
+      { name: 'level', min: 0, max: 1, step: 0.01 },
+      { name: 'attack', min: 0.001, max: 2, step: 0.001 },
+      { name: 'decay', min: 0.01, max: 3, step: 0.01 },
+      { name: 'sustain', min: 0, max: 1, step: 0.01 },
+      { name: 'release', min: 0.05, max: 5, step: 0.01 }
+    ];
+
+    function sliderId(op, param) {
+      return 'slider-op' + op + '-' + param;
+    }
+
+    function applyParamChange(op, param, value) {
+      if (!VOICE_DEFAULTS.operators[op] || VOICE_DEFAULTS.operators[op][param] === undefined) return;
+      VOICE_DEFAULTS.operators[op][param] = value;
+      const overrides = VOICE_DEFAULTS.operators.map(() => ({}));
+      overrides[op][param] = value;
+      liveVoices.slice().forEach(voice => voice.setParams(overrides));
+    }
+
+    function getParamUI(op, param) {
+      const el = document.getElementById(sliderId(op, param));
+      return el ? parseFloat(el.value) : undefined;
+    }
+
+    function setParamUI(op, param, value) {
+      const el = document.getElementById(sliderId(op, param));
+      if (!el) return;
+      el.value = String(value);
+      applyParamChange(op, param, parseFloat(el.value));
+    }
+
+    (function buildAlgorithmSelect() {
+      const select = document.createElement('select');
+      select.id = 'algorithm-select';
+      select.setAttribute('aria-label', 'Operator algorithm');
+      ALGORITHMS.forEach(name => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        select.appendChild(opt);
+      });
+      select.value = getAlgorithm();
+      select.addEventListener('change', function () {
+        setAlgorithm(select.value);
+      });
+      document.getElementById('controls').appendChild(select);
+      /* lazy singleton */
+      buildAlgorithmSelect.select = select;
+    })();
+
+    function getAlgorithmUI() {
+      return buildAlgorithmSelect.select.value;
+    }
+
+    function setAlgorithmUI(name) {
+      if (ALGORITHMS.indexOf(name) === -1) return;
+      buildAlgorithmSelect.select.value = name;
+    }
+
+    const PRESET_GLIDE_TC = 0.05;
+
+    function glideParam(param, value) {
+      const ctx = getContext();
+      if (!ctx) return;
+      const t = ctx.currentTime;
+      if (param.cancelAndHoldAtTime) {
+        param.cancelAndHoldAtTime(t);
+      } else {
+        param.cancelScheduledValues(t);
+        param.setValueAtTime(param.value, t);
+      }
+      param.setTargetAtTime(value, t, PRESET_GLIDE_TC);
+    }
+
+    function applyPreset(name) {
+      if (!Object.prototype.hasOwnProperty.call(PRESETS, name)) return;
+      const preset = PRESETS[name];
+      if (!preset) return;
+
+      const chain = getMasterChain();
+      if (!chain) return;
+
+      preset.operators.forEach((src, op) => {
+        if (!VOICE_DEFAULTS.operators[op]) return;
+        SLIDER_PARAMS.forEach(SP => {
+          if (src[SP.name] === undefined) return;
+          VOICE_DEFAULTS.operators[op][SP.name] = src[SP.name];
+          const el = document.getElementById(sliderId(op, SP.name));
+          if (el) el.value = String(src[SP.name]);
+        });
+      });
+
+      setAlgorithm(preset.algorithm);
+      setAlgorithmUI(preset.algorithm);
+
+      liveVoices.slice().forEach(voice => {
+        voice.operators.forEach((o, i) => {
+          const src = preset.operators[i] || {};
+          applyOperatorParams(voice, o, src, glideParam);
+        });
+      });
+
+      const fx = preset.fx || {};
+      if (fx.filterFrequency !== undefined) glideParam(chain.filter.frequency, fx.filterFrequency);
+      if (fx.filterQ !== undefined) glideParam(chain.filter.Q, fx.filterQ);
+      if (fx.delayTime !== undefined) {
+        glideParam(chain.delayL.delayTime, fx.delayTime);
+        glideParam(chain.delayR.delayTime, fx.delayTime);
+      }
+      if (fx.delayFeedback !== undefined) glideParam(chain.delayFeedback.gain, fx.delayFeedback);
+      if (fx.limiterThreshold !== undefined) glideParam(chain.limiter.threshold, fx.limiterThreshold);
+    }
+
+    (function buildPresetSelect() {
+      const select = document.createElement('select');
+      select.id = 'preset-select';
+      select.setAttribute('aria-label', 'Preset');
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = 'Preset…';
+      select.appendChild(placeholder);
+      Object.keys(PRESETS).forEach(name => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        select.appendChild(opt);
+      });
+      select.addEventListener('change', function () {
+        if (!select.value) return;
+        resumeAudio();
+        applyPreset(select.value);
+        select.value = '';
+      });
+      document.getElementById('controls').appendChild(select);
+      /* lazy singleton */
+      buildPresetSelect.select = select;
+    })();
+
+    (function buildParamSliders() {
+      const controls = document.getElementById('controls');
+      for (let op = 0; op < VOICE_DEFAULTS.operators.length; op++) {
+        const group = document.createElement('span');
+        group.className = 'op-group';
+        SLIDER_PARAMS.forEach(SP => {
+          const label = document.createElement('label');
+          label.className = 'param';
+          const caption = document.createElement('span');
+          caption.textContent = 'Op' + (op + 1) + ' ' + SP.name;
+          const input = document.createElement('input');
+          input.type = 'range';
+          input.id = sliderId(op, SP.name);
+          input.dataset.op = String(op);
+          input.dataset.param = SP.name;
+          input.min = String(SP.min);
+          input.max = String(SP.max);
+          input.step = String(SP.step);
+          input.value = String(VOICE_DEFAULTS.operators[op][SP.name]);
+          label.appendChild(caption);
+          label.appendChild(input);
+          group.appendChild(label);
+          input.addEventListener('input', function () {
+            applyParamChange(op, SP.name, parseFloat(input.value));
+          });
+        });
+        controls.appendChild(group);
+      }
+    })();
+
+    // --- visualization ---
+
+    const SPECTROGRAM_MIN_FREQ = 20;
+    const SPECTROGRAM_MAX_FREQ = 16000;
+
+    (function scopeLoop() {
+      const canvas = document.getElementById('scope');
+      const specCanvas = document.getElementById('spectrogram');
+      const scopeAttrW = canvas.width;
+      const scopeAttrH = canvas.height;
+      const specAttrW = specCanvas.width;
+      const specAttrH = specCanvas.height;
+      const ctx2d = canvas.getContext('2d');
+      const specCtx = specCanvas.getContext('2d');
+
+      let dpr = window.devicePixelRatio || 1;
+      let W = 0;
+      let H = 0;
+      let SW = 0;
+      let SH = 0;
+      let buffer = null;
+      let freqBuffer = null;
+
+      const specColumnCanvas = document.createElement('canvas');
+      const specColumnCtx = specColumnCanvas.getContext('2d');
+      let specColumn = null;
+      let specColBytes = null;
+
+      function applyCanvasSize(cnv, cssW, cssH) {
+        const bw = Math.max(1, Math.round(cssW * dpr));
+        const bh = Math.max(1, Math.round(cssH * dpr));
+        if (cnv.width !== bw) cnv.width = bw;
+        if (cnv.height !== bh) cnv.height = bh;
+        cnv.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function rebuildColumn() {
+        specColumnCanvas.width = 1;
+        specColumnCanvas.height = SH;
+        specColumn = specColumnCtx.createImageData(1, SH);
+        specColBytes = specColumn.data;
+      }
+
+      function resize() {
+        const nextDpr = window.devicePixelRatio || 1;
+        const nextW = canvas.clientWidth || scopeAttrW;
+        const nextH = canvas.clientHeight || scopeAttrH;
+        const nextSW = specCanvas.clientWidth || specAttrW;
+        const nextSH = specCanvas.clientHeight || specAttrH;
+        if (nextDpr === dpr && nextW === W && nextH === H && nextSW === SW && nextSH === SH) return;
+        const shChanged = nextSH !== SH;
+        dpr = nextDpr;
+        W = nextW;
+        H = nextH;
+        SW = nextSW;
+        SH = nextSH;
+        applyCanvasSize(canvas, W, H);
+        applyCanvasSize(specCanvas, SW, SH);
+        specCtx.imageSmoothingEnabled = false;
+        if (shChanged || !specColumn) rebuildColumn();
+        specCtx.fillStyle = '#000';
+        specCtx.fillRect(0, 0, SW, SH);
+      }
+
+      window.addEventListener('resize', resize);
+      resize();
+
+      const SPEC_STOPS = [
+        [0, 0, 20],
+        [0, 60, 160],
+        [0, 180, 220],
+        [240, 200, 40],
+        [255, 60, 20]
+      ];
+      const SPEC_LUT = (function () {
+        const lut = new Array(256);
+        for (let k = 0; k < 256; k++) {
+          const t = k / 255;
+          const pos = t * (SPEC_STOPS.length - 1);
+          const i = Math.min(SPEC_STOPS.length - 2, Math.floor(pos));
+          const f = pos - i;
+          const a = SPEC_STOPS[i];
+          const b = SPEC_STOPS[i + 1];
+          lut[k] = [
+            Math.round(a[0] + (b[0] - a[0]) * f),
+            Math.round(a[1] + (b[1] - a[1]) * f),
+            Math.round(a[2] + (b[2] - a[2]) * f)
+          ];
+        }
+        return lut;
+      })();
+
+      function dbToT(db) {
+        const t = (db + 100) / 100;
+        return t < 0 ? 0 : (t > 1 ? 1 : t);
+      }
+
+      function drawSpectrogram() {
+        let freq = null;
+        let nyquist = 0;
+        try {
+          if (getMasterChain.chain) {
+            const analyser = getAnalyser();
+            const bins = analyser.frequencyBinCount;
+            if (!freqBuffer || freqBuffer.length !== bins) {
+              freqBuffer = new Float32Array(bins);
+            }
+            analyser.getFloatFrequencyData(freqBuffer);
+            nyquist = getContext().sampleRate / 2;
+            freq = freqBuffer;
+          }
+        } catch (e) {
+          freq = null;
+        }
+
+        specCtx.drawImage(specCanvas, -1, 0, SW, SH);
+
+        if (!freq || nyquist <= 0) {
+          specCtx.fillStyle = '#000';
+          specCtx.fillRect(SW - 1, 0, 1, SH);
+          return;
+        }
+
+        const bins = freq.length;
+        const logRatio = Math.log(SPECTROGRAM_MAX_FREQ / SPECTROGRAM_MIN_FREQ);
+        for (let y = 0; y < SH; y++) {
+          const frac = 1 - y / (SH - 1);
+          const hz = SPECTROGRAM_MIN_FREQ * Math.exp(logRatio * frac);
+          const binPos = hz / nyquist * bins;
+          let db = -100;
+          if (binPos < 1) {
+            db = freq[0];
+          } else if (binPos >= bins - 1) {
+            db = freq[bins - 1];
+          } else {
+            const i = Math.floor(binPos);
+            const f = binPos - i;
+            db = freq[i] * (1 - f) + freq[i + 1] * f;
+          }
+          const c = SPEC_LUT[Math.round(dbToT(db) * 255)];
+          const o = y * 4;
+          specColBytes[o] = c[0];
+          specColBytes[o + 1] = c[1];
+          specColBytes[o + 2] = c[2];
+          specColBytes[o + 3] = 255;
+        }
+        specColumnCtx.putImageData(specColumn, 0, 0);
+        specCtx.drawImage(specColumnCanvas, SW - 1, 0, 1, SH);
+      }
+
+      function findTrigger(data) {
+        const half = data.length >> 1;
+        for (let i = 1; i < half; i++) {
+          if (data[i - 1] <= 0 && data[i] > 0) return i;
+        }
+        return -1;
+      }
+
+      function drawFlat() {
+        ctx2d.fillStyle = '#000';
+        ctx2d.fillRect(0, 0, W, H);
+        ctx2d.strokeStyle = '#7fb8ff';
+        ctx2d.beginPath();
+        ctx2d.moveTo(0, H / 2);
+        ctx2d.lineTo(W, H / 2);
+        ctx2d.stroke();
+      }
+
+      function frame() {
+        let data = null;
+        try {
+          if (getMasterChain.chain) {
+            const analyser = getAnalyser();
+            if (!buffer || buffer.length !== analyser.fftSize) {
+              buffer = new Float32Array(analyser.fftSize);
+            }
+            analyser.getFloatTimeDomainData(buffer);
+            data = buffer;
+          }
+        } catch (e) {
+          data = null;
+        }
+
+        ctx2d.fillStyle = '#000';
+        ctx2d.fillRect(0, 0, W, H);
+        ctx2d.strokeStyle = '#7fb8ff';
+        ctx2d.beginPath();
+
+        if (!data) {
+          ctx2d.moveTo(0, H / 2);
+          ctx2d.lineTo(W, H / 2);
+        } else {
+          const half = data.length >> 1;
+          const start = findTrigger(data);
+          const from = start === -1 ? 0 : start;
+          let started = false;
+          for (let x = 0; x < W; x++) {
+            const idx = from + Math.floor(x * half / W);
+            const y = (1 - data[idx]) * H / 2;
+            if (!started) {
+              ctx2d.moveTo(x, y);
+              started = true;
+            } else {
+              ctx2d.lineTo(x, y);
+            }
+          }
+        }
+        ctx2d.stroke();
+        drawSpectrogram();
+        requestAnimationFrame(frame);
+      }
+
+      drawFlat();
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
